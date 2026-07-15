@@ -28,6 +28,8 @@ class ExtractAgent(BaseAgent):
 
     def run(self, content: str, job_name: str = "") -> tuple[list[str], dict]:
         logger.debug("ExtractAgent 开始提取技能...")
+        if self.llm is None:
+            raise RuntimeError("未配置 DEEPSEEK_API_KEY，无法执行技能提取")
         chain = self.prompt | self.llm
         msg = chain.invoke({"content": content, "job_name": job_name or "未知岗位"})
         skill_list = [text.strip() for text in msg.content.strip().split(",") if text.strip()]

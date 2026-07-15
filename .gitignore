@@ -1,4 +1,6 @@
 __pycache__/
+.venv/
+.tmp/
 *.pyc
 .env
 data/

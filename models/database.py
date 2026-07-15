@@ -3,7 +3,7 @@ from sqlalchemy.orm import sessionmaker, DeclarativeBase
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy import DateTime
 from sqlalchemy.sql import func
-from core.config import settings
+from core.config import BASE_DIR, settings
 import datetime
 import os
 
@@ -15,13 +15,20 @@ def get_engine():
     """懒加载 SQLAlchemy engine，首次调用时才创建"""
     global _engine
     if _engine is None:
-        _engine = create_engine(
-            settings.DATABASE_URL,
-            echo=os.getenv("SQL_ECHO", "false").lower() == "true",
-            pool_size=10,
-            max_overflow=20,
-            connect_args={"charset": "utf8mb4"},
-        )
+        database_url = settings.DATABASE_URL
+        engine_options = {
+            "echo": os.getenv("SQL_ECHO", "false").lower() == "true",
+        }
+        if database_url.startswith("sqlite"):
+            (BASE_DIR / "data").mkdir(parents=True, exist_ok=True)
+            engine_options["connect_args"] = {"check_same_thread": False}
+        else:
+            engine_options.update({
+                "pool_size": 10,
+                "max_overflow": 20,
+                "connect_args": {"charset": "utf8mb4"},
+            })
+        _engine = create_engine(database_url, **engine_options)
     return _engine
 
 

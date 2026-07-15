@@ -1075,12 +1075,22 @@ def _normalize_job_type(raw: str | None) -> str:
     return raw.strip()
 
 
+def _format_db_datetime(value, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """兼容 ORM datetime 与 SQLite 原生 SQL 返回的 ISO 时间字符串。"""
+    if not value:
+        return ""
+    if hasattr(value, "strftime"):
+        return value.strftime(fmt)
+    text_value = str(value)
+    return text_value[:10] if fmt == "%Y-%m-%d" else text_value[:16]
+
+
 def _build_dashboard_filters(
     job_keyword: str, job_type: str, start_date: str, end_date: str
 ) -> tuple[dict, list[str], str | None]:
     """校验并构建筛选条件。返回 (params, scope_notes, error)。"""
     import re
-    from datetime import datetime
+    from datetime import datetime, timedelta
 
     params: dict = {}
     scope_notes: list[str] = []
@@ -1106,6 +1116,12 @@ def _build_dashboard_filters(
         if not date_pattern.match(ed):
             return params, scope_notes, "end_date 格式无效，需 YYYY-MM-DD"
         params["end_date"] = ed
+        try:
+            params["end_date_exclusive"] = (
+                datetime.strptime(ed, "%Y-%m-%d") + timedelta(days=1)
+            ).strftime("%Y-%m-%d")
+        except ValueError:
+            return params, scope_notes, "日期格式无效"
     if sd and ed:
         try:
             if datetime.strptime(sd, "%Y-%m-%d") > datetime.strptime(ed, "%Y-%m-%d"):
@@ -1134,8 +1150,8 @@ def _build_where_clauses(params: dict) -> tuple[str, str, str]:
         jd_clauses.append("AND fetched_at >= :start_date")
         profile_clauses.append("AND created_at >= :start_date")
     if "end_date" in params:
-        jd_clauses.append("AND fetched_at < DATE_ADD(:end_date, INTERVAL 1 DAY)")
-        profile_clauses.append("AND created_at < DATE_ADD(:end_date, INTERVAL 1 DAY)")
+        jd_clauses.append("AND fetched_at < :end_date_exclusive")
+        profile_clauses.append("AND created_at < :end_date_exclusive")
 
     return (
         " ".join(jd_clauses),
@@ -1269,7 +1285,7 @@ def dashboard_overview(
         max_fetched = session.execute(
             text("SELECT MAX(fetched_at) FROM jd_documents")
         ).scalar()
-        updated_at = max_fetched.strftime("%Y-%m-%d %H:%M") if max_fetched else "更新时间暂不可用"
+        updated_at = _format_db_datetime(max_fetched) or "更新时间暂不可用"
 
     # ── 洞察 ──
     insights = _build_insights(top_jobs, job_type_distribution, skill_heatmap,
@@ -1322,7 +1338,7 @@ def dashboard_skill_trend(job_name: str = Query("")):
             {
                 "skill": r[0],
                 "count": r[1],
-                "last_seen": r[2].strftime("%Y-%m-%d") if r[2] else "",
+                "last_seen": _format_db_datetime(r[2], "%Y-%m-%d"),
             }
             for r in rows
         ]
@@ -1399,7 +1415,7 @@ def dashboard_skill_evidence(
                     "job_name": row[0] or "",
                     "title": row[1] or "",
                     "company": row[2] or "",
-                    "fetched_at": row[4].strftime("%Y-%m-%d") if row[4] else "",
+                    "fetched_at": _format_db_datetime(row[4], "%Y-%m-%d"),
                 },
             }
 
