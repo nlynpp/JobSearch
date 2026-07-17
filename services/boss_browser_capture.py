@@ -6,9 +6,16 @@
 参考: D:\boss投递\boss_firefox.py (BossScraper)
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
+import signal
+import subprocess
+import threading
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -19,12 +26,202 @@ from core.logger import get_logger
 logger = get_logger(__name__)
 
 # 浏览器 profile 目录（项目根目录下 .boss_profile）
-_PROFILE_DIR = Path(__file__).resolve().parent.parent / ".boss_profile" / "jobsearch_browser"
+_PROFILE_DIR = Path(__file__).resolve().parent.parent / ".boss_profile" / "jobsearch_edge_visible"
 _STATE_FILE = Path(__file__).resolve().parent.parent / ".boss_profile" / "browser_state.json"
+_PROFILE_LOCK_NAMES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+
+def _terminate_automation_edge_processes() -> None:
+    """Terminate Edge processes launched through Playwright in this container."""
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return
+
+    profile_arg = f"--user-data-dir={_PROFILE_DIR}".encode()
+    process_ids = []
+    for proc_dir in proc_root.iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        try:
+            cmdline = (proc_dir / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"msedge" in cmdline and profile_arg in cmdline:
+            process_ids.append(int(proc_dir.name))
+
+    for process_id in process_ids:
+        try:
+            os.kill(process_id, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    deadline = time.monotonic() + 1.5
+    remaining = process_ids
+    while remaining and time.monotonic() < deadline:
+        time.sleep(0.05)
+        alive = []
+        for process_id in remaining:
+            try:
+                os.kill(process_id, 0)
+                alive.append(process_id)
+            except ProcessLookupError:
+                pass
+        remaining = alive
+
+    for process_id in remaining:
+        try:
+            os.kill(process_id, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+class _CdpPage:
+    """Small synchronous CDP page adapter for the methods this service uses."""
+
+    def __init__(self, websocket_url: str):
+        import websocket
+
+        self._websocket_module = websocket
+        self._ws = websocket.create_connection(
+            websocket_url,
+            timeout=10,
+            suppress_origin=True,
+        )
+        self._message_id = 0
+        self._closed = False
+        self._call("Page.enable")
+        self._call("Runtime.enable")
+
+    def _call(self, method: str, params: dict = None, timeout: float = 120):
+        if self._closed:
+            raise RuntimeError("CDP 页面连接已关闭")
+        self._message_id += 1
+        message_id = self._message_id
+        self._ws.send(json.dumps({
+            "id": message_id,
+            "method": method,
+            "params": params or {},
+        }))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                self._ws.settimeout(min(2, max(0.1, deadline - time.monotonic())))
+                message = json.loads(self._ws.recv())
+            except self._websocket_module.WebSocketTimeoutException:
+                continue
+            if message.get("id") != message_id:
+                continue
+            if message.get("error"):
+                error = message["error"]
+                raise RuntimeError(
+                    f"CDP {method} 失败: {error.get('message', error)}"
+                )
+            return message.get("result", {})
+        raise TimeoutError(f"CDP {method} 超时")
+
+    @property
+    def url(self) -> str:
+        try:
+            return self.evaluate("() => window.location.href") or ""
+        except Exception:
+            return ""
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def evaluate(self, script: str):
+        source = script.strip()
+        if (
+            source.startswith("() =>")
+            or source.startswith("async () =>")
+            or source.startswith("function")
+        ):
+            source = f"({source})()"
+        result = self._call(
+            "Runtime.evaluate",
+            {
+                "expression": source,
+                "awaitPromise": True,
+                "returnByValue": True,
+                "userGesture": True,
+            },
+        )
+        if result.get("exceptionDetails"):
+            details = result["exceptionDetails"]
+            raise RuntimeError(
+                details.get("text")
+                or details.get("exception", {}).get("description")
+                or "页面脚本执行失败"
+            )
+        remote_object = result.get("result", {})
+        return remote_object.get("value")
+
+    def goto(
+        self,
+        url: str,
+        wait_until: str = "domcontentloaded",
+        timeout: int = 30000,
+    ):
+        result = self._call("Page.navigate", {"url": url}, timeout=timeout / 1000)
+        if result.get("errorText"):
+            raise RuntimeError(f"页面导航失败: {result['errorText']}")
+        self.wait_for_load_state(wait_until, timeout=timeout)
+
+    def wait_for_timeout(self, milliseconds: int):
+        time.sleep(milliseconds / 1000)
+
+    def wait_for_load_state(
+        self,
+        state: str = "domcontentloaded",
+        timeout: int = 30000,
+    ):
+        deadline = time.monotonic() + timeout / 1000
+        while time.monotonic() < deadline:
+            try:
+                ready_state = self.evaluate("() => document.readyState")
+                if ready_state in ("interactive", "complete"):
+                    return
+            except Exception:
+                pass
+            time.sleep(0.2)
+        raise TimeoutError(f"等待页面状态 {state} 超时")
+
+    def bring_to_front(self):
+        self._call("Page.bringToFront", timeout=5)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._ws.close()
+        except Exception:
+            pass
+
+
+class _CdpContext:
+    """Context facade used by existing page-selection code."""
+
+    def __init__(self, page: _CdpPage):
+        self.pages = [page]
+
+    def add_init_script(self, script: str):
+        self.pages[0]._call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": script},
+            timeout=5,
+        )
+
+    def close(self):
+        for page in self.pages:
+            page.close()
+
+    def storage_state(self):
+        return {"cookies": [], "origins": []}
 
 # Boss 直聘 URL
 BOSS_LOGIN_URL = "https://www.zhipin.com/web/user/?ka=header-login"
-BOSS_SEARCH_URL = "https://www.zhipin.com/web/geek/job"
+BOSS_SEARCH_URL = "https://www.zhipin.com/web/geek/jobs"
 _BOSS_JOB_LIST_API = "https://www.zhipin.com/wapi/zpgeek/search/joblist.json"
 _BOSS_JOB_DETAIL_API = "https://www.zhipin.com/wapi/zpgeek/job/detail.json"
 
@@ -86,16 +283,78 @@ class BossBrowserCapture:
     """Boss 直聘 Playwright 浏览器采集器。
 
     使用持久化浏览器上下文，用户可手动登录/验证。
-    优先 Firefox，回退 Chromium。
+    使用 Microsoft Edge 的 Linux 稳定版。
     """
 
     def __init__(self):
         self._pw = None
+        self._browser = None
+        self._edge_process = None
         self._ctx = None
         self.page = None
         self._running = False
         self._logged_in = False
         self._status_msg = "未启动"
+        self._last_search_url = ""
+
+    def _launch_visible_edge(self, url: str) -> None:
+        """Launch the user-visible Edge process and wait for its CDP endpoint."""
+        for lock_name in _PROFILE_LOCK_NAMES:
+            try:
+                (_PROFILE_DIR / lock_name).unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning(f"清理 Edge profile 遗留锁失败: {e}")
+
+        edge_command = [
+            "microsoft-edge",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
+            "--disable-sync",
+            "--disable-features=msEdgeFirstRunExperience,msForceBrowserSignIn",
+            f"--user-data-dir={_PROFILE_DIR}",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=9222",
+            url,
+        ]
+        self._edge_process = subprocess.Popen(
+            edge_command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self._edge_process.poll() is not None:
+                raise RuntimeError(
+                    f"Edge 提前退出，退出码 {self._edge_process.returncode}"
+                )
+            try:
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:9222/json/version", timeout=0.5
+                ):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("等待 Edge 调试端口超时")
+
+    def _stop_visible_edge(self) -> None:
+        """Stop and reap the visible Edge process before profile reuse."""
+        if self._edge_process:
+            try:
+                if self._edge_process.poll() is None:
+                    self._edge_process.terminate()
+                self._edge_process.wait(timeout=3)
+            except Exception:
+                try:
+                    self._edge_process.kill()
+                    self._edge_process.wait(timeout=2)
+                except Exception:
+                    pass
+        self._edge_process = None
+        _terminate_automation_edge_processes()
 
     def start(self, headless: bool = False) -> BrowserStatus:
         """启动浏览器。
@@ -106,99 +365,38 @@ class BossBrowserCapture:
         Returns:
             BrowserStatus
         """
-        if self._running and self.page is not None:
-            return BrowserStatus(
-                running=True, logged_in=self._logged_in,
-                status="运行中", message="浏览器已在运行",
-                current_url=self.page.url if self.page else "",
-            )
+        if self._running:
+            current_status = self.status()
+            if current_status.running:
+                return current_status
+            logger.warning("检测到 Edge 僵死状态，重新启动可见浏览器")
 
         try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            return BrowserStatus(
-                running=False, logged_in=False,
-                status="未启动",
-                message="未安装 playwright，请运行: pip install playwright && playwright install firefox"
-            )
-
-        try:
-            self._pw = sync_playwright().start()
+            _terminate_automation_edge_processes()
             _PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-
-            kw = {
-                "headless": headless,
-                "viewport": {"width": 1280, "height": 800},
-                "locale": "zh-CN",
-            }
-
-            # 优先 Firefox，回退 Chromium
             try:
-                self._ctx = self._pw.firefox.launch_persistent_context(
-                    str(_PROFILE_DIR), **kw
-                )
-                logger.info("Firefox 浏览器已启动")
+                self._launch_visible_edge(BOSS_LOGIN_URL)
+                logger.info("Microsoft Edge 可见登录窗口已启动")
             except Exception as e:
-                logger.warning(f"Firefox 启动失败，尝试 Chromium: {e}")
-                try:
-                    self._ctx = self._pw.chromium.launch_persistent_context(
-                        str(_PROFILE_DIR), **kw
-                    )
-                    logger.info("Chromium 浏览器已启动")
-                except Exception as e2:
-                    logger.error(f"Chromium 也启动失败: {e2}")
-                    self._pw.stop()
-                    self._pw = None
-                    return BrowserStatus(
-                        running=False, logged_in=False,
-                        status="未启动",
-                        message=f"浏览器启动失败: {e2}。请运行: playwright install firefox"
-                    )
-
-            # 注入反检测脚本
-            try:
-                self._ctx.add_init_script(_ANTI_DETECT_SCRIPT)
-            except Exception:
-                pass
-
-            # 获取或创建页面
-            if self._ctx.pages:
-                self.page = self._ctx.pages[0]
-            else:
-                self.page = self._ctx.new_page()
+                logger.error(f"Microsoft Edge 启动失败: {e}")
+                _terminate_automation_edge_processes()
+                if self._edge_process:
+                    try:
+                        if self._edge_process.poll() is None:
+                            self._edge_process.kill()
+                        self._edge_process.wait(timeout=2)
+                    except Exception:
+                        pass
+                self._edge_process = None
+                return BrowserStatus(
+                    running=False, logged_in=False,
+                    status="未启动",
+                    message=f"Microsoft Edge 启动失败: {e}"
+                )
 
             self._running = True
             self._status_msg = "运行中"
-
-            # 主动跳转到 Boss 登录页（参考 boss_firefox.py 启动后 goto 登录页）
-            self._navigate_to_boss()
-
-            # 扫描所有页面，选择最佳 Boss 页面
-            best_page, logged_in, reason = self._select_best_boss_page()
-            if best_page:
-                self.page = best_page
-            self._logged_in = logged_in
-
-            page_count = len(self._ctx.pages) if self._ctx else 0
-
-            if logged_in:
-                return BrowserStatus(
-                    running=True, logged_in=True,
-                    status="运行中",
-                    message="Boss 浏览器已登录",
-                    current_url=self.page.url if self.page else "",
-                    page_count=page_count,
-                    detection_reason=reason,
-                )
-            else:
-                return BrowserStatus(
-                    running=True, logged_in=False,
-                    status="需登录",
-                    message="已打开 Boss 登录页，请扫码/验证登录后重试采集",
-                    current_url=self.page.url if self.page else "",
-                    page_count=page_count,
-                    detection_reason=reason,
-                )
+            return self.status()
 
         except Exception as e:
             logger.error(f"浏览器启动异常: {e}")
@@ -221,10 +419,22 @@ class BossBrowserCapture:
                         json.dump(state, f, ensure_ascii=False)
                 except Exception:
                     pass
+            close_watchdog = None
+            if self._ctx or self._browser:
+                close_watchdog = threading.Timer(
+                    3.0, _terminate_automation_edge_processes
+                )
+                close_watchdog.daemon = True
+                close_watchdog.start()
                 try:
-                    self._ctx.close()
+                    if self._ctx:
+                        self._ctx.close()
+                    if self._browser:
+                        self._browser.close()
                 except Exception:
                     pass
+                finally:
+                    close_watchdog.cancel()
         except Exception as e:
             logger.warning(f"关闭浏览器异常: {e}")
         finally:
@@ -234,6 +444,19 @@ class BossBrowserCapture:
                 except Exception:
                     pass
             self._pw = None
+            self._browser = None
+            if self._edge_process:
+                try:
+                    if self._edge_process.poll() is None:
+                        self._edge_process.terminate()
+                    self._edge_process.wait(timeout=2)
+                except Exception:
+                    try:
+                        self._edge_process.kill()
+                        self._edge_process.wait(timeout=2)
+                    except Exception:
+                        pass
+            self._edge_process = None
             self._ctx = None
             self.page = None
             self._running = False
@@ -245,18 +468,166 @@ class BossBrowserCapture:
             status="已停止", message="浏览器已关闭"
         )
 
+    def _read_cdp_targets(self) -> list[dict]:
+        """Read visible Edge tabs without attaching an automation client."""
+        try:
+            with urllib.request.urlopen(
+                "http://127.0.0.1:9222/json/list", timeout=1
+            ) as response:
+                targets = json.load(response)
+            return [
+                target for target in targets
+                if target.get("type") == "page"
+            ]
+        except Exception:
+            return []
+
+    def _cdp_endpoint_alive(self) -> bool:
+        """Return whether the visible Edge control endpoint still responds."""
+        for _ in range(2):
+            try:
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:9222/json/version", timeout=0.5
+                ):
+                    return True
+            except Exception:
+                time.sleep(0.1)
+        return False
+
+    def _visible_window_status(self) -> BrowserStatus:
+        targets = self._read_cdp_targets()
+        if not targets and not self._cdp_endpoint_alive():
+            self._running = False
+            self._logged_in = False
+            self._status_msg = "Edge 页面进程已停止"
+            return BrowserStatus(
+                running=False,
+                logged_in=False,
+                status="浏览器异常",
+                message="Edge 页面进程已停止，请点击“打开浏览器”重新启动",
+                current_url="",
+                page_count=0,
+                detection_reason="Edge 主进程残留，但调试端口不可用",
+            )
+
+        boss_targets = [
+            target for target in targets
+            if "zhipin.com" in target.get("url", "")
+        ]
+        target = boss_targets[0] if boss_targets else (targets[0] if targets else {})
+        current_url = target.get("url", "")
+        title = target.get("title", "")
+        needs_verification = (
+            "/web/passport/" in current_url
+            or "/verify" in current_url.lower()
+            or "_security_check=" in current_url.lower()
+            or "验证" in title
+        )
+        logged_in = bool(
+            "zhipin.com" in current_url
+            and not needs_verification
+            and "/web/user" not in current_url
+            and "login" not in current_url.lower()
+            and "登录" not in title
+        )
+        self._logged_in = logged_in
+        return BrowserStatus(
+            running=True,
+            logged_in=logged_in,
+            status="运行中" if logged_in else ("需验证" if needs_verification else "需登录"),
+            message=(
+                "Boss 浏览器已登录"
+                if logged_in
+                else (
+                    "请在可见 Edge 窗口中完成 BOSS 安全验证"
+                    if needs_verification
+                    else "已打开 Boss 登录页，请在可见窗口中完成登录"
+                )
+            ),
+            current_url=current_url,
+            page_count=len(targets),
+            detection_reason=(
+                "可见窗口已离开登录页"
+                if logged_in
+                else (
+                    "BOSS 安全验证页"
+                    if needs_verification
+                    else "可见 Edge 登录窗口等待验证"
+                )
+            ),
+        )
+
+    def _attach_automation(self) -> None:
+        """Attach a lightweight CDP adapter to the already logged-in page."""
+        if self._ctx is not None:
+            return
+        targets = self._read_cdp_targets()
+        boss_targets = [
+            target for target in targets
+            if "zhipin.com" in target.get("url", "")
+        ]
+        target = boss_targets[0] if boss_targets else (targets[0] if targets else None)
+        if not target or not target.get("webSocketDebuggerUrl"):
+            raise RuntimeError("未找到可控制的 Edge 页面，请重新启动浏览器")
+
+        self.page = _CdpPage(target["webSocketDebuggerUrl"])
+        self._ctx = _CdpContext(self.page)
+        try:
+            self._ctx.add_init_script(_ANTI_DETECT_SCRIPT)
+        except Exception:
+            pass
+        self.page.bring_to_front()
+        logger.info(f"已连接可见 Edge 页面: {self.page.url}")
+
+    def _restore_visible_window(self) -> None:
+        """Detach CDP while leaving the visible Edge window open."""
+        try:
+            if self._ctx:
+                self._ctx.close()
+        except Exception as e:
+            logger.warning(f"断开 Edge 调试连接异常: {e}")
+        finally:
+            self._ctx = None
+            self.page = None
+            self._browser = None
+            self._pw = None
+
+        if self._edge_process and self._edge_process.poll() is None:
+            self._running = True
+            self._status_msg = "运行中"
+            logger.info("已断开自动化连接，可见 Edge 保持运行")
+        else:
+            self._running = False
+            self._status_msg = "Edge 已退出"
+
     def status(self) -> BrowserStatus:
         """获取当前浏览器状态（扫描所有页面）"""
-        if not self._running or self._ctx is None:
+        if not self._running:
             return BrowserStatus(
                 running=False, logged_in=False,
                 status="未启动", message=self._status_msg
             )
+        if self._edge_process and self._edge_process.poll() is not None:
+            self._running = False
+            self._status_msg = "Edge 已退出"
+            return BrowserStatus(
+                running=False, logged_in=False,
+                status="未启动", message=self._status_msg
+            )
+        if self._ctx is None:
+            return self._visible_window_status()
 
         # 扫描所有页面，选择最佳 Boss 页面
         best_page, logged_in, reason = self._select_best_boss_page()
         if best_page:
             self.page = best_page
+            for open_page in list(self._ctx.pages):
+                if open_page != best_page and open_page.url == "about:blank":
+                    try:
+                        open_page.close()
+                    except Exception:
+                        pass
+            self.page.bring_to_front()
         self._logged_in = logged_in
 
         page_count = len(self._ctx.pages) if self._ctx else 0
@@ -315,6 +686,9 @@ class BossBrowserCapture:
         # ── 非 Boss 站 ──
         if "zhipin.com" not in url:
             return False, f"非 Boss 站: {url}"
+
+        if "_security_check=" in url.lower():
+            return False, "BOSS 安全验证页"
 
         # ── Boss 站内，综合判断 ──
         try:
@@ -413,10 +787,12 @@ class BossBrowserCapture:
             if "zhipin.com" not in current_url:
                 logger.info(f"当前页面非 Boss，跳转到登录页: {BOSS_LOGIN_URL}")
                 self.page.goto(BOSS_LOGIN_URL, wait_until="domcontentloaded", timeout=20000)
+                self.page.bring_to_front()
             # 如果在 Boss 站但未登录，也跳转到登录页
             elif not self._check_login():
                 logger.info("Boss 站内但未登录，跳转到登录页")
                 self.page.goto(BOSS_LOGIN_URL, wait_until="domcontentloaded", timeout=20000)
+                self.page.bring_to_front()
         except Exception as e:
             logger.warning(f"跳转 Boss 登录页失败: {e}")
 
@@ -426,14 +802,27 @@ class BossBrowserCapture:
         如果浏览器未启动，先启动。
         然后跳转到登录页。
         """
-        if not self._running or self._ctx is None:
+        if not self._running:
             # 先启动浏览器
             result = self.start(headless=False)
             if not result.running:
                 return result
+        if self._ctx is None:
+            try:
+                url = urllib.parse.quote(BOSS_LOGIN_URL, safe="")
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:9222/json/new?{url}",
+                    method="PUT",
+                )
+                with urllib.request.urlopen(request, timeout=2):
+                    pass
+            except Exception as e:
+                logger.warning(f"通过 Edge 调试端口打开登录页失败: {e}")
+            return self.status()
 
         try:
             self.page.goto(BOSS_LOGIN_URL, wait_until="domcontentloaded", timeout=20000)
+            self.page.bring_to_front()
             logger.info("已打开 Boss 登录页")
         except Exception as e:
             logger.warning(f"打开登录页失败: {e}")
@@ -475,8 +864,9 @@ class BossBrowserCapture:
             JD 列表 [{"title", "company", "salary", "city", "experience",
                       "education", "raw_text", "source_url", ...}]
         """
-        if not self._running or self._ctx is None:
+        if not self._running:
             raise RuntimeError("浏览器未启动")
+        self._attach_automation()
 
         # 扫描所有页面，选择最佳已登录 Boss 页面
         best_page, logged_in, reason = self._select_best_boss_page()
@@ -489,13 +879,47 @@ class BossBrowserCapture:
 
         city_code = _CITY_CODES.get(city, "")
         search_url = self._build_search_url(job_name, city_code, filters)
+        self._last_search_url = search_url
         logger.info(f"Boss 浏览器采集: job_name={job_name}, city={city}, url={search_url}")
 
-        # 导航到搜索页
+        # 导航到搜索页。BOSS 当前使用 /web/geek/jobs；旧的 singular
+        # /web/geek/job 会先重定向并丢失 query，导致后续 evaluate 撞上
+        # 正在进行的导航并报 Execution context was destroyed。
         try:
-            self.page.goto(search_url, wait_until="networkidle", timeout=30000)
+            self.page.goto(
+                search_url,
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
         except Exception as e:
-            logger.warning(f"页面加载超时，继续尝试: {e}")
+            if "interrupted by another navigation" in str(e):
+                logger.info(f"搜索页发生站内重定向，等待稳定: {e}")
+            else:
+                logger.warning(f"页面加载超时，继续尝试: {e}")
+
+        # SPA 可能在登录恢复、城市选择或安全检查时继续跳转。等待 URL
+        # 连续稳定后再执行 XHR/DOM，避免执行上下文在 evaluate 中被销毁。
+        try:
+            stable_url = ""
+            stable_rounds = 0
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline and stable_rounds < 3:
+                current_url = self.page.url
+                if current_url == stable_url:
+                    stable_rounds += 1
+                else:
+                    stable_url = current_url
+                    stable_rounds = 0
+                self.page.wait_for_timeout(400)
+            self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+            logger.info(f"Boss 搜索页已稳定: {self.page.url}")
+        except Exception as e:
+            logger.warning(f"等待搜索页稳定失败，继续尝试: {e}")
+
+        if "_security_check=" in (self.page.url or "").lower():
+            raise RuntimeError(
+                "触发 BOSS 安全验证，请在可见 Edge 窗口中手动完成验证后重试"
+            )
 
         # 再次检查是否被重定向到登录页
         if not self._check_login():
@@ -525,15 +949,15 @@ class BossBrowserCapture:
 
     def _build_search_url(self, job_name: str, city_code: str = "", filters: dict = None) -> str:
         """构建搜索 URL"""
-        params = f"query={job_name}"
+        params = {"query": job_name}
         if city_code:
-            params += f"&city={city_code}"
+            params["city"] = city_code
         if filters:
             if filters.get("experience"):
-                params += f"&experience={filters['experience']}"
+                params["experience"] = filters["experience"]
             if filters.get("education"):
-                params += f"&degree={filters['education']}"
-        return f"{BOSS_SEARCH_URL}?{params}"
+                params["degree"] = filters["education"]
+        return f"{BOSS_SEARCH_URL}?{urllib.parse.urlencode(params)}"
 
     def _fetch_jobs_via_xhr(
         self, job_name: str, city_code: str, max_jobs: int, filters: dict = None
@@ -888,14 +1312,68 @@ class BossBrowserCapture:
 
 # 全局单例
 _browser_capture: Optional[BossBrowserCapture] = None
+_browser_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="boss-browser")
 
 
-def get_browser_capture() -> BossBrowserCapture:
+def _run_browser_method(method_name: str, *args, **kwargs):
+    """Run every Playwright operation on its owning thread.
+
+    FastAPI executes synchronous endpoints in a worker pool, so two requests
+    are not guaranteed to use the same thread. Playwright's synchronous API is
+    thread-affine; starting on one request thread and stopping on another can
+    leave Edge alive while the application reports it as stopped.
+    """
+    def invoke():
+        global _browser_capture
+        if _browser_capture is None:
+            _browser_capture = BossBrowserCapture()
+        if method_name == "search_and_capture":
+            try:
+                return getattr(_browser_capture, method_name)(*args, **kwargs)
+            finally:
+                _browser_capture._restore_visible_window()
+        return getattr(_browser_capture, method_name)(*args, **kwargs)
+
+    return _browser_executor.submit(invoke).result()
+
+
+class _BrowserCaptureProxy:
+    """Thread-safe facade used by API and capture services."""
+
+    def start(self, headless: bool = False) -> BrowserStatus:
+        return _run_browser_method("start", headless=headless)
+
+    def stop(self) -> BrowserStatus:
+        return _run_browser_method("stop")
+
+    def status(self) -> BrowserStatus:
+        return _run_browser_method("status")
+
+    def open_login_page(self) -> BrowserStatus:
+        return _run_browser_method("open_login_page")
+
+    def search_and_capture(
+        self,
+        job_name: str,
+        city: str = "",
+        max_jobs: int = 10,
+        filters: dict = None,
+    ) -> list[dict]:
+        return _run_browser_method(
+            "search_and_capture",
+            job_name=job_name,
+            city=city,
+            max_jobs=max_jobs,
+            filters=filters,
+        )
+
+
+_browser_proxy = _BrowserCaptureProxy()
+
+
+def get_browser_capture() -> _BrowserCaptureProxy:
     """获取全局浏览器采集器实例"""
-    global _browser_capture
-    if _browser_capture is None:
-        _browser_capture = BossBrowserCapture()
-    return _browser_capture
+    return _browser_proxy
 
 
 def start_browser(headless: bool = False) -> BrowserStatus:

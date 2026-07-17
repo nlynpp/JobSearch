@@ -386,6 +386,41 @@ def test_dedup_still_works_with_browser_capture():
 
 # ── v0.25.2 浏览器导航测试 ──
 
+def _start_capture_with_mock_edge(capture, targets):
+    """Start a capture instance with the visible Edge/CDP boundary mocked."""
+    from io import BytesIO
+    import json
+    from tempfile import TemporaryDirectory
+    from unittest.mock import MagicMock, patch
+
+    mock_process = MagicMock()
+    mock_process.poll.return_value = None
+
+    def mock_urlopen(request, timeout=None):
+        url = request.full_url if hasattr(request, "full_url") else str(request)
+        payload = targets if url.endswith("/json/list") else {}
+        return BytesIO(json.dumps(payload).encode("utf-8"))
+
+    with TemporaryDirectory() as profile_dir:
+        with patch(
+                    "services.boss_browser_capture.subprocess.Popen",
+                    return_value=mock_process,
+                ) as mock_popen, \
+                patch(
+                    "services.boss_browser_capture.urllib.request.urlopen",
+                    side_effect=mock_urlopen,
+                ), \
+                patch(
+                    "services.boss_browser_capture._PROFILE_DIR",
+                    Path(profile_dir),
+                ), \
+                patch(
+                    "services.boss_browser_capture._STATE_FILE",
+                    Path(profile_dir) / "browser_state.json",
+                ):
+            return capture.start(headless=False), mock_popen
+
+
 def test_start_navigates_to_login_when_on_google():
     """启动后如果当前页是 Google，应跳转到 Boss 登录页"""
     from services.boss_browser_capture import BossBrowserCapture
@@ -401,20 +436,11 @@ def test_start_navigates_to_login_when_on_google():
     mock_ctx = MagicMock()
     mock_ctx.pages = [mock_page]
 
-    mock_pw = MagicMock()
-    mock_pw.firefox.launch_persistent_context.return_value = mock_ctx
+    result, mock_popen = _start_capture_with_mock_edge(capture, [])
 
-    with patch("playwright.sync_api.sync_playwright") as mock_sp:
-        mock_sp.return_value.start.return_value = mock_pw
-        with patch("services.boss_browser_capture._PROFILE_DIR") as mock_dir:
-            mock_dir.mkdir = MagicMock()
-            result = capture.start(headless=False)
-
-    # 应该调用 goto 登录页
-    mock_page.goto.assert_called_once()
-    call_args = mock_page.goto.call_args
-    assert "zhipin.com" in call_args[0][0]
-    assert "user" in call_args[0][0] or "login" in call_args[0][0]
+    command = mock_popen.call_args.args[0]
+    assert result.running is True
+    assert any("zhipin.com" in argument for argument in command)
 
 
 def test_start_shows_login_message_when_not_logged_in():
@@ -432,14 +458,11 @@ def test_start_shows_login_message_when_not_logged_in():
     mock_ctx = MagicMock()
     mock_ctx.pages = [mock_page]
 
-    mock_pw = MagicMock()
-    mock_pw.firefox.launch_persistent_context.return_value = mock_ctx
-
-    with patch("playwright.sync_api.sync_playwright") as mock_sp:
-        mock_sp.return_value.start.return_value = mock_pw
-        with patch("services.boss_browser_capture._PROFILE_DIR") as mock_dir:
-            mock_dir.mkdir = MagicMock()
-            result = capture.start(headless=False)
+    result, _ = _start_capture_with_mock_edge(capture, [{
+        "type": "page",
+        "url": "https://www.zhipin.com/web/user/?ka=header-login",
+        "title": "BOSS直聘注册登录",
+    }])
 
     assert result.running is True
     assert result.logged_in is False
@@ -461,14 +484,11 @@ def test_start_shows_logged_in_message_when_authenticated():
     mock_ctx = MagicMock()
     mock_ctx.pages = [mock_page]
 
-    mock_pw = MagicMock()
-    mock_pw.firefox.launch_persistent_context.return_value = mock_ctx
-
-    with patch("playwright.sync_api.sync_playwright") as mock_sp:
-        mock_sp.return_value.start.return_value = mock_pw
-        with patch("services.boss_browser_capture._PROFILE_DIR") as mock_dir:
-            mock_dir.mkdir = MagicMock()
-            result = capture.start(headless=False)
+    result, _ = _start_capture_with_mock_edge(capture, [{
+        "type": "page",
+        "url": "https://www.zhipin.com/web/geek/job",
+        "title": "BOSS直聘",
+    }])
 
     assert result.running is True
     assert result.logged_in is True
@@ -511,18 +531,18 @@ def test_multi_page_finds_boss_logged_in_page():
     mock_ctx = MagicMock()
     mock_ctx.pages = [mock_google, mock_boss]
 
-    mock_pw = MagicMock()
-    mock_pw.firefox.launch_persistent_context.return_value = mock_ctx
-
-    with patch("playwright.sync_api.sync_playwright") as mock_sp:
-        mock_sp.return_value.start.return_value = mock_pw
-        with patch("services.boss_browser_capture._PROFILE_DIR") as mock_dir:
-            mock_dir.mkdir = MagicMock()
-            result = capture.start(headless=False)
+    result, _ = _start_capture_with_mock_edge(capture, [
+        {"type": "page", "url": "https://www.google.com/", "title": "Google"},
+        {
+            "type": "page",
+            "url": "https://www.zhipin.com/web/geek/jobs?security_check=1",
+            "title": "BOSS直聘",
+        },
+    ])
 
     assert result.running is True
     assert result.logged_in is True
-    assert capture.page == mock_boss  # 应选择 Boss 页面
+    assert "zhipin.com" in result.current_url
 
 
 def test_security_check_page_with_auth_content_is_logged_in():
@@ -540,17 +560,14 @@ def test_security_check_page_with_auth_content_is_logged_in():
     mock_ctx = MagicMock()
     mock_ctx.pages = [mock_page]
 
-    mock_pw = MagicMock()
-    mock_pw.firefox.launch_persistent_context.return_value = mock_ctx
-
-    with patch("playwright.sync_api.sync_playwright") as mock_sp:
-        mock_sp.return_value.start.return_value = mock_pw
-        with patch("services.boss_browser_capture._PROFILE_DIR") as mock_dir:
-            mock_dir.mkdir = MagicMock()
-            result = capture.start(headless=False)
+    result, _ = _start_capture_with_mock_edge(capture, [{
+        "type": "page",
+        "url": "https://www.zhipin.com/web/geek/jobs?security_check=1",
+        "title": "BOSS直聘",
+    }])
 
     assert result.logged_in is True
-    assert "已登录" in result.detection_reason
+    assert "离开登录页" in result.detection_reason
 
 
 def test_login_page_detected_as_not_logged_in():
@@ -568,17 +585,75 @@ def test_login_page_detected_as_not_logged_in():
     mock_ctx = MagicMock()
     mock_ctx.pages = [mock_page]
 
-    mock_pw = MagicMock()
-    mock_pw.firefox.launch_persistent_context.return_value = mock_ctx
-
-    with patch("playwright.sync_api.sync_playwright") as mock_sp:
-        mock_sp.return_value.start.return_value = mock_pw
-        with patch("services.boss_browser_capture._PROFILE_DIR") as mock_dir:
-            mock_dir.mkdir = MagicMock()
-            result = capture.start(headless=False)
+    result, _ = _start_capture_with_mock_edge(capture, [{
+        "type": "page",
+        "url": "https://www.zhipin.com/web/user/?ka=header-login",
+        "title": "BOSS直聘注册登录",
+    }])
 
     assert result.logged_in is False
     assert "登录" in result.detection_reason
+
+
+def test_visible_security_verification_page_is_not_logged_in():
+    from services.boss_browser_capture import BossBrowserCapture
+    from unittest.mock import MagicMock
+
+    capture = BossBrowserCapture()
+    capture._running = True
+    capture._edge_process = MagicMock()
+    capture._edge_process.poll.return_value = None
+    capture._read_cdp_targets = MagicMock(return_value=[{
+        "type": "page",
+        "url": "https://www.zhipin.com/web/passport/zp/verify.html",
+        "title": "安全验证",
+    }])
+
+    result = capture.status()
+
+    assert result.logged_in is False
+    assert result.status == "需验证"
+    assert "安全验证" in result.message
+
+
+def test_visible_security_check_query_is_not_logged_in():
+    from services.boss_browser_capture import BossBrowserCapture
+    from unittest.mock import MagicMock
+
+    capture = BossBrowserCapture()
+    capture._running = True
+    capture._edge_process = MagicMock()
+    capture._edge_process.poll.return_value = None
+    capture._read_cdp_targets = MagicMock(return_value=[{
+        "type": "page",
+        "url": "https://www.zhipin.com/?_security_check=2_1784281229683",
+        "title": "BOSS直聘",
+    }])
+
+    result = capture.status()
+
+    assert result.logged_in is False
+    assert result.status == "需验证"
+    assert "安全验证" in result.message
+
+
+def test_status_marks_edge_unhealthy_when_debug_endpoint_disappears():
+    from services.boss_browser_capture import BossBrowserCapture
+    from unittest.mock import MagicMock
+
+    capture = BossBrowserCapture()
+    capture._running = True
+    capture._edge_process = MagicMock()
+    capture._edge_process.poll.return_value = None
+    capture._read_cdp_targets = MagicMock(return_value=[])
+    capture._cdp_endpoint_alive = MagicMock(return_value=False)
+
+    result = capture.status()
+
+    assert result.running is False
+    assert result.status == "浏览器异常"
+    assert "重新启动" in result.message
+    assert capture._running is False
 
 
 def test_status_updates_self_page_to_boss_page():
@@ -610,6 +685,22 @@ def test_status_updates_self_page_to_boss_page():
 
     assert result.logged_in is True
     assert capture.page == mock_boss  # 应切换到 Boss 页面
+
+
+def test_build_search_url_uses_current_jobs_route_and_encodes_query():
+    from services.boss_browser_capture import BossBrowserCapture
+
+    url = BossBrowserCapture()._build_search_url(
+        "Agent 开发",
+        "101210100",
+        {"experience": "104", "education": "203"},
+    )
+
+    assert url.startswith("https://www.zhipin.com/web/geek/jobs?")
+    assert "query=Agent+%E5%BC%80%E5%8F%91" in url
+    assert "city=101210100" in url
+    assert "experience=104" in url
+    assert "degree=203" in url
 
 
 def test_search_and_capture_selects_boss_page():

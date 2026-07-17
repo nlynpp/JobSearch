@@ -32,7 +32,7 @@
 | **前端** | 原生 HTML/CSS/JS，暗色主题 |
 | **后端** | FastAPI + SQLAlchemy |
 | **数据库** | MySQL（可选 SQLite） |
-| **浏览器采集** | Playwright（Firefox/Chromium） |
+| **浏览器采集** | Playwright（Microsoft Edge） |
 | **LLM** | DeepSeek / OpenAI 兼容 API（可选） |
 | **评测** | Golden Set 自动评测框架 |
 
@@ -47,7 +47,7 @@ pip install -r requirements.txt
 ### 2. 安装 Playwright 浏览器
 
 ```bash
-playwright install firefox
+# 请同时安装 Microsoft Edge；Docker 部署会自动安装 Linux 稳定版。
 # 或
 playwright install chromium
 ```

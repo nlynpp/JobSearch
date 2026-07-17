@@ -28,6 +28,12 @@ LANDING_PAGE = Path(__file__).resolve().parent.parent / "joblab-landing-page-v2.
 app = FastAPI(title="求职技能分析助手")
 
 
+@app.get("/health", tags=["system"])
+def health_check():
+    """Container/orchestrator liveness endpoint."""
+    return {"status": "ok"}
+
+
 @app.on_event("startup")
 def on_startup():
     logger.info("服务启动，初始化数据库...")

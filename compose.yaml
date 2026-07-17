@@ -1,0 +1,37 @@
+services:
+  joblab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-m.daocloud.io/docker.io/library/python:3.12-slim-bookworm}
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}
+        DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian-security}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    image: joblab:local
+    container_name: joblab
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"
+    environment:
+      DATABASE_URL: sqlite:////app/data/joblab.db
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-https://api.deepseek.com}
+      MODEL_NAME: ${MODEL_NAME:-deepseek-chat}
+      UTILITY_MODEL_NAME: ${UTILITY_MODEL_NAME:-deepseek-chat}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-text-embedding-v4}
+      ANYSEARCH_API_KEY: ${ANYSEARCH_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      SQL_ECHO: ${SQL_ECHO:-false}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
+    volumes:
+      - joblab-data:/app/data
+      - joblab-boss-profile:/app/.boss_profile
+    stop_grace_period: 20s
+
+volumes:
+  joblab-data:
+  joblab-boss-profile:
